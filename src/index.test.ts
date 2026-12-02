@@ -2859,3 +2859,513 @@ describe("inlinePrompt option", () => {
     expect(visible).toMatch(/✔ Enter your name: [^\n]*Tom/);
   });
 });
+
+describe("chunked input (multiple keys per chunk, torn sequences)", () => {
+  let input: ReturnType<typeof createTTYInput>;
+  let output: ReturnType<typeof createNullOutput>;
+
+  beforeEach(() => {
+    input = createTTYInput();
+    output = createNullOutput();
+  });
+
+  // --- Multiple keys per chunk and sequences torn across chunks ---
+
+  const tick = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  // Emit raw bytes as one data chunk; input.send wraps strings only
+  const sendRaw = (data: string | Buffer) => {
+    input.emit("data", Buffer.isBuffer(data) ? data : Buffer.from(data));
+  };
+  const chunkedOpts = () => ({ input, output: output.stream, prefix: "", helpFooter: false });
+
+  it("submits text and Enter that arrive in one chunk", async () => {
+    const promise = readMultiline("", chunkedOpts());
+    sendRaw("hi\r");
+    expect(await promise).toEqual(["hi", null]);
+  });
+
+  it("applies Backspace that shares a chunk with typed text", async () => {
+    const promise = readMultiline("", chunkedOpts());
+    sendRaw("ab\x7f");
+    await tick(5);
+    sendRaw("\r");
+    expect(await promise).toEqual(["a", null]);
+  });
+
+  it("keeps newlines of a multi-line paste sent as plain keystrokes without markers", async () => {
+    const promise = readMultiline("", chunkedOpts());
+    sendRaw("one\ntwo\nthree");
+    await tick(5);
+    sendRaw("\r");
+    expect(await promise).toEqual(["one\ntwo\nthree", null]);
+  });
+
+  it("reassembles a cursor key torn across two chunks", async () => {
+    const promise = readMultiline("", chunkedOpts());
+    sendRaw("x\x1b[");
+    await tick(5);
+    sendRaw("A");
+    await tick(5);
+    sendRaw("y");
+    sendRaw("\r");
+    expect(await promise).toEqual(["yx", null]);
+  });
+
+  it("reassembles a UTF-8 character torn across two chunks", async () => {
+    const promise = readMultiline("", chunkedOpts());
+    sendRaw(Buffer.from([0xe3, 0x81]));
+    await tick(5);
+    sendRaw(Buffer.from([0x82]));
+    sendRaw("\r");
+    expect(await promise).toEqual(["\u3042", null]);
+  });
+
+  it("continues a UTF-8 character cut by the ending key of a read in the next read", async () => {
+    const first = readMultiline("", chunkedOpts());
+    sendRaw(Buffer.concat([Buffer.from("first\r"), Buffer.from([0xe3, 0x81])]));
+    expect(await first).toEqual(["first", null]);
+
+    const second = readMultiline("", chunkedOpts());
+    sendRaw(Buffer.concat([Buffer.from([0x82]), Buffer.from("\r")]));
+    expect(await second).toEqual(["\u3042", null]);
+  });
+
+  it("carries keys that follow a submit over to the next read on the same stream", async () => {
+    const first = readMultiline("", chunkedOpts());
+    sendRaw("first\rsecond\r");
+    expect(await first).toEqual(["first", null]);
+
+    const second = readMultiline("", chunkedOpts());
+    expect(await second).toEqual(["second", null]);
+  });
+
+  it("does not write keys that follow the submit to the output during the first read", async () => {
+    const first = readMultiline("", chunkedOpts());
+    sendRaw("first\rsecond\r");
+    expect(await first).toEqual(["first", null]);
+    // cleanup ends with the kitty-disable sequence: exactly one cleanup, and nothing after it
+    const raw = output.chunks.join("");
+    const cleanupEnd = raw.indexOf("\x1b[<u") + "\x1b[<u".length;
+    expect(raw.indexOf("\x1b[<u")).not.toBe(-1);
+    expect(raw.indexOf("\x1b[<u", cleanupEnd)).toBe(-1);
+    expect(raw.slice(cleanupEnd)).toBe("");
+  });
+
+  it("does not submit early when Alt+Enter is torn across two chunks", async () => {
+    const promise = readMultiline("", chunkedOpts());
+    sendRaw("a\x1b");
+    await tick(5);
+    sendRaw("\rb\r");
+    expect(await promise).toEqual(["a\nb", null]);
+  });
+
+  it("leaves paste mode when the paste end marker is torn across two chunks", async () => {
+    const promise = readMultiline("", chunkedOpts());
+    sendRaw("\x1b[200~a\nb\x1b");
+    await tick(5);
+    sendRaw("[201~\r");
+    expect(await promise).toEqual(["a\nb", null]);
+  });
+
+  it("drops an unknown CSI reply glued to typed keys and keeps the keys", async () => {
+    const promise = readMultiline("", chunkedOpts());
+    sendRaw("\x1b[?1uab\r");
+    expect(await promise).toEqual(["ab", null]);
+  });
+
+  it("drops an SS3 sequence glued to typed keys and keeps the keys", async () => {
+    const promise = readMultiline("", chunkedOpts());
+    sendRaw("\x1bOPab\r");
+    expect(await promise).toEqual(["ab", null]);
+  });
+
+  it("reassembles an SS3 sequence torn across two chunks", async () => {
+    const promise = readMultiline("", chunkedOpts());
+    sendRaw("\x1bO");
+    await tick(5);
+    sendRaw("P");
+    sendRaw("ab\r");
+    expect(await promise).toEqual(["ab", null]);
+  });
+
+  it("drops a CSI sequence with intermediate bytes glued to typed keys and keeps the keys", async () => {
+    const promise = readMultiline("", chunkedOpts());
+    sendRaw("\x1b[1 qab\r");
+    expect(await promise).toEqual(["ab", null]);
+  });
+
+  it("drops an OSC sequence glued to typed keys and keeps the keys", async () => {
+    const promise = readMultiline("", chunkedOpts());
+    sendRaw("\x1b]0;title\x07ab\r");
+    expect(await promise).toEqual(["ab", null]);
+  });
+
+  it("drops an OSC sequence torn across two chunks and keeps the keys", async () => {
+    const promise = readMultiline("", chunkedOpts());
+    sendRaw("\x1b]0;ti");
+    await tick(5);
+    sendRaw("tle\x07ab\r");
+    expect(await promise).toEqual(["ab", null]);
+  });
+
+  it("drops a DCS sequence glued to typed keys and keeps the keys", async () => {
+    const promise = readMultiline("", chunkedOpts());
+    sendRaw("\x1bP1;2q\x1b\\ab\r");
+    expect(await promise).toEqual(["ab", null]);
+  });
+
+  it("drops a DCS sequence torn across two chunks and keeps the keys", async () => {
+    const promise = readMultiline("", chunkedOpts());
+    sendRaw("\x1bP1;2q\x1b");
+    await tick(5);
+    sendRaw("\\ab\r");
+    expect(await promise).toEqual(["ab", null]);
+  });
+
+  it("flushes a torn string sequence at the ESC timeout and keeps later keys as text", async () => {
+    const promise = readMultiline("", chunkedOpts());
+    sendRaw("\x1b]0;ti");
+    await tick(80);
+    sendRaw("tle\x07ab\r");
+    expect(await promise).toEqual(["tleab", null]);
+  });
+
+  it("inserts an emoji sent in one chunk as a single character", async () => {
+    // maxLength 1 admits exactly one character: the surrogate pair is one token,
+    // and a split pair would leave a lone surrogate behind
+    const promise = readMultiline("", { ...chunkedOpts(), maxLength: 1 });
+    sendRaw(Buffer.from("\u{1F600}"));
+    sendRaw("\r");
+    expect(await promise).toEqual(["\u{1F600}", null]);
+  });
+
+  it("drops ESC followed by an emoji without leaking the emoji as text", async () => {
+    const promise = readMultiline("", chunkedOpts());
+    sendRaw(Buffer.from("\x1b\u{1F600}"));
+    sendRaw("\r");
+    expect(await promise).toEqual(["", null]);
+  });
+
+  it("drops an SS3 sequence followed by an emoji without leaking the emoji as text", async () => {
+    const promise = readMultiline("", chunkedOpts());
+    sendRaw(Buffer.from("\x1bO\u{1F600}"));
+    sendRaw("\r");
+    expect(await promise).toEqual(["", null]);
+  });
+
+  it("inserts pasted text that is cut across several chunks in the middle", async () => {
+    const promise = readMultiline("", chunkedOpts());
+    sendRaw("\x1b[200~hello ");
+    await tick(5);
+    sendRaw("wor");
+    await tick(5);
+    sendRaw("ld\x1b[201~");
+    sendRaw("\r");
+    expect(await promise).toEqual(["hello world", null]);
+  });
+
+  it("flushes a held incomplete sequence after the ESC timeout", async () => {
+    const promise = readMultiline("", chunkedOpts());
+    sendRaw("abc");
+    sendRaw("\x1b[1;");
+    await tick(80);
+    sendRaw("X");
+    sendRaw("\r");
+    expect(await promise).toEqual(["abcX", null]);
+  });
+
+  it("keeps processing keys in the same read when validation rejects the Enter", async () => {
+    const promise = readMultiline("", {
+      ...chunkedOpts(),
+      validate: (v) => (v.length < 3 ? "Too short" : undefined),
+    });
+    sendRaw("ab\rcd\r");
+    expect(await promise).toEqual(["abcd", null]);
+  });
+
+  // --- Inside a paste the grammar does not run ---
+
+  it("keeps a string introducer inside a paste as paste text", async () => {
+    const promise = readMultiline("", chunkedOpts());
+    sendRaw("\x1b[200~before\x1b]0;title\x1b[201~\r");
+    expect(await promise).toEqual(["before]0;title", null]);
+  });
+
+  it("keeps a DCS introducer inside a paste as paste text", async () => {
+    const promise = readMultiline("", chunkedOpts());
+    sendRaw("\x1b[200~text\x1bPfoo\x1b[201~\r");
+    expect(await promise).toEqual(["textPfoo", null]);
+  });
+
+  it("drops a lone ESC before the paste end marker inside a paste", async () => {
+    const promise = readMultiline("", chunkedOpts());
+    sendRaw("\x1b[200~abc\x1b\x1b[201~\r");
+    expect(await promise).toEqual(["abc", null]);
+  });
+
+  it("keeps an SOS introducer inside a paste as paste text", async () => {
+    const promise = readMultiline("", chunkedOpts());
+    sendRaw("\x1b[200~t\x1bX1\x1b[201~\r");
+    expect(await promise).toEqual(["tX1", null]);
+  });
+
+  it("keeps a PM introducer inside a paste as paste text", async () => {
+    const promise = readMultiline("", chunkedOpts());
+    sendRaw("\x1b[200~t\x1b^1\x1b[201~\r");
+    expect(await promise).toEqual(["t^1", null]);
+  });
+
+  it("keeps an APC introducer inside a paste as paste text", async () => {
+    const promise = readMultiline("", chunkedOpts());
+    sendRaw("\x1b[200~t\x1b_1\x1b[201~\r");
+    expect(await promise).toEqual(["t_1", null]);
+  });
+
+  it("skips a paste start marker inside a paste", async () => {
+    const promise = readMultiline("", chunkedOpts());
+    sendRaw("\x1b[200~ab\x1b[200~cd\x1b[201~\r");
+    expect(await promise).toEqual(["abcd", null]);
+  });
+
+  it("still submits after a paste that held a torn marker", async () => {
+    const first = readMultiline("", chunkedOpts());
+    sendRaw("\x1b[200~before\x1b");
+    await tick(5);
+    sendRaw("]0;title\x1b[201~\r");
+    expect(await first).toEqual(["before]0;title", null]);
+
+    const second = readMultiline("", chunkedOpts());
+    sendRaw("hi\r");
+    expect(await second).toEqual(["hi", null]);
+  });
+
+  it("still cancels after a paste that held a torn marker", async () => {
+    const first = readMultiline("", chunkedOpts());
+    sendRaw("\x1b[200~before\x1b");
+    await tick(5);
+    sendRaw("]0;title\x1b[201~\r");
+    expect(await first).toEqual(["before]0;title", null]);
+
+    const second = readMultiline("", chunkedOpts());
+    sendRaw("\x03");
+    expect(await second).toEqual(["", { kind: "cancel", message: "Input cancelled" }]);
+  });
+
+  // --- The key map is looked up without its prototype ---
+
+  it("inserts a run that names an Object.prototype member", async () => {
+    const promise = readMultiline("", chunkedOpts());
+    sendRaw("constructor\r");
+    expect(await promise).toEqual(["constructor", null]);
+  });
+
+  it("inserts valueOf between newlines", async () => {
+    const promise = readMultiline("", chunkedOpts());
+    sendRaw("a\nvalueOf\nb");
+    await tick(5);
+    sendRaw("\r");
+    expect(await promise).toEqual(["a\nvalueOf\nb", null]);
+  });
+
+  it("inserts toString before a backspace", async () => {
+    const promise = readMultiline("", chunkedOpts());
+    sendRaw("abc");
+    sendRaw("toString\x7f");
+    sendRaw("\r");
+    // the backspace removes the final g of the inserted run
+    expect(await promise).toEqual(["abctoStrin", null]);
+  });
+
+  it("inserts prototype words as text after a held tail is flushed", async () => {
+    const promise = readMultiline("", chunkedOpts());
+    sendRaw("\x1b");
+    await tick(80);
+    sendRaw("toString\r");
+    expect(await promise).toEqual(["toString", null]);
+  });
+
+  it("inserts constructor after the kitty fallback rebuilds the key map", async () => {
+    const promise = readMultiline("", {
+      input,
+      output: output.stream,
+      prefix: "",
+      preferNewlineOnEnter: true,
+    });
+    // kitty detection (unsupported in tests) has rebuilt the key map by now
+    await tick(150);
+    sendRaw("constructor");
+    sendRaw("\r"); // the fallback rebuild made Enter submit again
+    expect(await promise).toEqual(["constructor", null]);
+  });
+
+  // --- A held tail keeps its deadline ---
+
+  it("keeps typing after an unterminated string sequence is dropped at its deadline", async () => {
+    const promise = readMultiline("", chunkedOpts());
+    sendRaw("\x1b]0;unterminated");
+    await tick(30);
+    sendRaw("x");
+    await tick(30);
+    sendRaw("hi\r");
+    expect(await promise).toEqual(["hi", null]);
+  });
+
+  it("still cancels after an unterminated string sequence is dropped at its deadline", async () => {
+    const promise = readMultiline("", chunkedOpts());
+    sendRaw("\x1b]0;unterminated");
+    await tick(30);
+    sendRaw("x");
+    await tick(30);
+    sendRaw("\x03");
+    const [value, error] = await promise;
+    expect(value).toBe("");
+    expect(error).toEqual({ kind: "cancel", message: "Input cancelled" });
+  });
+
+  it("still reassembles a torn cursor key while a tail deadline is pending", async () => {
+    const promise = readMultiline("", chunkedOpts());
+    sendRaw("x\x1b[");
+    await tick(20);
+    sendRaw("A");
+    await tick(5);
+    sendRaw("y");
+    sendRaw("\r");
+    expect(await promise).toEqual(["yx", null]);
+  });
+
+  it("still recalls history on the second Up 80 ms apart in double mode", async () => {
+    const promise = readMultiline("", {
+      ...chunkedOpts(),
+      history: ["old"],
+      historyArrowNavigation: "double",
+    });
+    sendRaw("\x1b[A");
+    await tick(80);
+    sendRaw("\x1b[A");
+    sendRaw("\r");
+    expect(await promise).toEqual(["old", null]);
+  });
+
+  it("cancels on Ctrl+C glued after an incomplete CSI", async () => {
+    const promise = readMultiline("", chunkedOpts());
+    sendRaw("\x1b[1;\x03");
+    const [value, error] = await promise;
+    expect(value).toBe("");
+    expect(error).toEqual({ kind: "cancel", message: "Input cancelled" });
+  });
+
+  it("reassembles a cursor key after a held incomplete CSI ended by a new ESC", async () => {
+    const promise = readMultiline("", chunkedOpts());
+    sendRaw("a\x1b[1;");
+    await tick(5);
+    sendRaw("\x1b[Db\r");
+    expect(await promise).toEqual(["ba", null]);
+  });
+
+  // --- SOS / PM / APC introducers ---
+
+  it("drops an SOS sequence glued to typed keys and keeps the keys", async () => {
+    const promise = readMultiline("", chunkedOpts());
+    sendRaw("\x1bX1\x1b\\ab\r");
+    expect(await promise).toEqual(["ab", null]);
+  });
+
+  it("drops a PM sequence glued to typed keys and keeps the keys", async () => {
+    const promise = readMultiline("", chunkedOpts());
+    sendRaw("\x1b^1\x1b\\ab\r");
+    expect(await promise).toEqual(["ab", null]);
+  });
+
+  it("drops an APC sequence glued to typed keys and keeps the keys", async () => {
+    const promise = readMultiline("", chunkedOpts());
+    sendRaw("\x1b_1\x1b\\ab\r");
+    expect(await promise).toEqual(["ab", null]);
+  });
+
+  it("drops an SOS sequence torn across two chunks and keeps the keys", async () => {
+    const promise = readMultiline("", chunkedOpts());
+    sendRaw("\x1bX1\x1b");
+    await tick(5);
+    sendRaw("\\ab\r");
+    expect(await promise).toEqual(["ab", null]);
+  });
+
+  // --- A deadline belongs to one held tail ---
+
+  it("reassembles two torn arrows each within its own deadline", async () => {
+    const promise = readMultiline("", chunkedOpts());
+    sendRaw("xy\x1b[");
+    await tick(40);
+    sendRaw("D\x1b[");
+    await tick(25);
+    sendRaw("DZ\r");
+    // the same keys one per chunk: x, y, Left, Left, Z, Enter
+    expect(await promise).toEqual(["Zxy", null]);
+  });
+
+  it("does not submit early when a second tail follows a completed arrow", async () => {
+    const promise = readMultiline("", chunkedOpts());
+    sendRaw("a\x1b[");
+    await tick(40);
+    sendRaw("D\x1b");
+    await tick(25);
+    sendRaw("\rb\r");
+    // the same keys one per chunk: a, Left (cursor before a), Alt+Enter
+    // (splits at the cursor: line 1 empty, line 2 "a"), b, Enter -> "\nba"
+    expect(await promise).toEqual(["\nba", null]);
+  });
+
+  it("ends a paste whose torn marker follows another completed sequence", async () => {
+    const first = readMultiline("", chunkedOpts());
+    sendRaw("a\x1b[");
+    await tick(40);
+    sendRaw("D\x1b[200~hi\x1b[20");
+    await tick(25);
+    sendRaw("1~\r");
+    // the same keys one per chunk: a, Left, paste start, hi pasted, paste end, Enter
+    expect(await first).toEqual(["hia", null]);
+
+    const second = readMultiline("", chunkedOpts());
+    sendRaw("\x03");
+    expect(await second).toEqual(["", { kind: "cancel", message: "Input cancelled" }]);
+  });
+
+  // --- Guards for tokenizer branches ---
+
+  it("inserts text around a Backspace glued mid-run", async () => {
+    const promise = readMultiline("", chunkedOpts());
+    sendRaw("ab\x7fcd\r");
+    expect(await promise).toEqual(["acd", null]);
+  });
+
+  it("still recalls history when a torn Up completes before the deadline", async () => {
+    const promise = readMultiline("", {
+      ...chunkedOpts(),
+      history: ["old"],
+      historyArrowNavigation: "double",
+    });
+    sendRaw("\x1b[");
+    await tick(20);
+    sendRaw("A");
+    await tick(80);
+    sendRaw("\x1b[A");
+    sendRaw("\r");
+    expect(await promise).toEqual(["old", null]);
+  });
+
+  it("flushes a torn paste marker as paste text", async () => {
+    const promise = readMultiline("", chunkedOpts());
+    sendRaw("\x1b[200~ab\x1b[20");
+    await tick(80);
+    sendRaw("x\x1b[201~\r");
+    expect(await promise).toEqual(["ab[20x", null]);
+  });
+
+  it("consumes a trailing inner paste start marker without inserting it", async () => {
+    const promise = readMultiline("", chunkedOpts());
+    sendRaw("\x1b[200~ab\x1b[200~");
+    await tick(80);
+    sendRaw("cd\x1b[201~\r");
+    expect(await promise).toEqual(["abcd", null]);
+  });
+});

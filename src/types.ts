@@ -341,6 +341,8 @@ export interface EditorState {
   keyboardMode: boolean;
   escBuffer: string;
   escTimer: ReturnType<typeof setTimeout> | null;
+  /** Set once the read has ended (submit/cancel/EOF); onData parks the rest of the chunk for the next read */
+  readEnded: boolean;
 
   // Options (readonly after init)
   maxLines: number | undefined;

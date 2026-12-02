@@ -2,7 +2,7 @@ import { stringWidth } from "./chars.js";
 import { handleDelete } from "./editing.js";
 import { buildHelpFooter, detectKittyProtocol } from "./footer.js";
 import { appendPersistedHistory, loadHistory } from "./history.js";
-import { buildKeyMap, onData } from "./input.js";
+import { buildKeyMap, drainPendingInput, onData } from "./input.js";
 import * as presets from "./presets/index.js";
 import {
   clearBelowEditor,
@@ -228,6 +228,7 @@ function readFromTTY(
       keyboardMode: false,
       escBuffer: "",
       escTimer: null,
+      readEnded: false,
       maxLines,
       maxLength,
       validate,
@@ -240,7 +241,7 @@ function readFromTTY(
       viewport: null,
       transform,
       inlinePrompt,
-      keyMap: {},
+      keyMap: Object.create(null),
       buffering: false,
       writeBuffer: "",
     };
@@ -263,6 +264,7 @@ function readFromTTY(
 
     function cleanup() {
       active = false;
+      state.readEnded = true;
       if (state.escTimer) {
         clearTimeout(state.escTimer);
         state.escTimer = null;
@@ -455,7 +457,7 @@ function readFromTTY(
         // Windows Terminal for fullscreen toggle.
         if (!kittySupported && state.preferNewlineOnEnter) {
           state.preferNewlineOnEnter = false;
-          state.keyMap = {};
+          state.keyMap = Object.create(null);
           buildKeyMap(state, submit, cancel, handleEOF);
         }
         const columns = ("columns" in ttyOut && ttyOut.columns) || 80;
@@ -465,10 +467,12 @@ function readFromTTY(
     }
 
     function dataHandler(data: Buffer) {
-      onData(state, data);
+      onData(state, input, data);
     }
 
     input.on("data", dataHandler);
+    // Keys that arrived after the read-ending key of the previous read on this stream
+    drainPendingInput(state, input);
   });
 }
 

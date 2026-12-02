@@ -1,3 +1,4 @@
+import { StringDecoder } from "node:string_decoder";
 import {
   deleteToLineEnd,
   deleteToLineStart,
@@ -25,7 +26,7 @@ import {
   wordRight,
 } from "./navigation.js";
 import { clearScreen } from "./rendering.js";
-import type { EditorState, ModifiedEnterKey } from "./types.js";
+import type { EditorState, ModifiedEnterKey, TTYInput } from "./types.js";
 
 const PASTE_START = "\x1b[200~";
 const PASTE_END = "\x1b[201~";
@@ -223,6 +224,11 @@ function flushEscBuffer(state: EditorState): void {
   state.escTimer = null;
   const buf = state.escBuffer;
   state.escBuffer = "";
+  if (state.isPasting) {
+    // the held text was paste text waiting for a possible marker, not a key
+    processPaste(state, buf);
+    return;
+  }
   const handler = state.keyMap[buf];
   if (handler) {
     const prevAttempt = state.historyArrowAttempt;
@@ -235,26 +241,176 @@ function flushEscBuffer(state: EditorState): void {
   }
 }
 
-/** Handle raw data from the input stream, buffering ESC sequences as needed */
-export function onData(state: EditorState, data: Buffer): void {
-  const seq = data.toString();
+/** Keys that arrived in the same chunk as the key ending the previous read, and the stream's decoder */
+interface PendingInput {
+  text: string;
+  decoder: StringDecoder;
+}
 
-  if (state.escBuffer) {
+const pendingByInput = new WeakMap<TTYInput, PendingInput>();
+
+/** Per input stream: parked keys plus the UTF-8 decoder, so a code point cut across chunks or reads survives */
+function entryFor(input: TTYInput): PendingInput {
+  let entry = pendingByInput.get(input);
+  if (!entry) {
+    entry = { text: "", decoder: new StringDecoder("utf8") };
+    pendingByInput.set(input, entry);
+  }
+  return entry;
+}
+
+/**
+ * Resolve the token starting at `start`, or null when the text ends inside a
+ * sequence that a later chunk may complete (held in escBuffer until the
+ * timeout flushes it). While a paste is on, the grammar does not run: the
+ * two paste markers are the only sequences known, everything else is paste
+ * text. Otherwise tokens follow the terminal grammar: paste markers and
+ * CSI (ESC [ parameters intermediates final), SS3 (ESC O char), string
+ * sequences such as OSC and DCS (ESC ] P X ^ _ ... BEL or ESC \\), ESC plus
+ * one code point, control characters, and runs of printable text (a
+ * surrogate pair stays whole).
+ */
+function nextToken(
+  state: EditorState,
+  text: string,
+  start: number,
+): { token: string; end: number } | null {
+  if (state.isPasting) {
+    // Inside a paste the grammar does not run: PASTE_END ends the paste and
+    // the rest is paste text for processPaste, which splits on PASTE_START
+    // itself. A trailing piece that may still grow into a marker waits for
+    // the next chunk; a whole trailing PASTE_START does not (processInput
+    // consumes it), which is why the prefix check excludes the full length.
+    const endIdx = text.indexOf(PASTE_END, start);
+    if (endIdx === start) return { token: PASTE_END, end: start + PASTE_END.length };
+    if (endIdx !== -1) return { token: text.slice(start, endIdx), end: endIdx };
+    const esc = text.lastIndexOf("\x1b");
+    if (esc >= start) {
+      const tail = text.slice(esc);
+      if (
+        tail.length < PASTE_START.length &&
+        (PASTE_START.startsWith(tail) || PASTE_END.startsWith(tail))
+      ) {
+        if (esc === start) return null;
+        return { token: text.slice(start, esc), end: esc };
+      }
+    }
+    return { token: text.slice(start), end: text.length };
+  }
+  const code = text.charCodeAt(start);
+  if (code === 0x1b) {
+    const next = start + 1;
+    if (next >= text.length) return null; // lone ESC: the sequence may continue in the next chunk
+    const intro = text.charCodeAt(next);
+    if (intro === 0x5b) {
+      let i = next + 1;
+      while (i < text.length && text.charCodeAt(i) >= 0x30 && text.charCodeAt(i) <= 0x3f) i += 1;
+      while (i < text.length && text.charCodeAt(i) >= 0x20 && text.charCodeAt(i) <= 0x2f) i += 1;
+      if (i >= text.length) return null; // incomplete CSI
+      if (text.charCodeAt(i) >= 0x40 && text.charCodeAt(i) <= 0x7e) i += 1;
+      return { token: text.slice(start, i), end: i };
+    }
+    if (intro === 0x4f) {
+      // SS3: ESC O + one code point
+      if (next + 1 >= text.length) return null;
+      const ss3 = text.codePointAt(next + 1) as number;
+      const end = next + 1 + (ss3 > 0xffff ? 2 : 1);
+      return { token: text.slice(start, end), end };
+    }
+    if (intro === 0x5d || intro === 0x50 || intro === 0x58 || intro === 0x5e || intro === 0x5f) {
+      // String sequence (OSC, DCS, SOS, PM, APC): through BEL or ST (ESC \).
+      // A reply from the terminal is never typed text, so it is dropped whole.
+      let i = next + 1;
+      while (i < text.length) {
+        const c = text.charCodeAt(i);
+        if (c === 0x07) return { token: text.slice(start, i + 1), end: i + 1 };
+        if (c === 0x1b && text.charCodeAt(i + 1) === 0x5c)
+          return { token: text.slice(start, i + 2), end: i + 2 };
+        i += 1;
+      }
+      return null; // unterminated: held for the next chunk or the ESC timeout
+    }
+    const cp = text.codePointAt(next) as number;
+    const end = next + (cp > 0xffff ? 2 : 1);
+    return { token: text.slice(start, end), end };
+  }
+  if (code < 0x20 || code === 0x7f) {
+    return { token: text.slice(start, start + 1), end: start + 1 };
+  }
+  let i = start + 1;
+  while (i < text.length) {
+    const c = text.charCodeAt(i);
+    if (c < 0x20 || c === 0x7f) break;
+    i += 1;
+  }
+  return { token: text.slice(start, i), end: i };
+}
+
+/**
+ * Dispatch tokens until the text is consumed, an incomplete tail is held, or
+ * a key ends the read. When the read ends (submit/cancel/EOF), the rest is
+ * parked for the next readMultiline call on the same input stream; otherwise
+ * an incomplete tail is held in escBuffer and flushed after ESC_TIMEOUT.
+ * A deadline belongs to one held tail: a tail that is still growing keeps
+ * its timer, a tail that is complete starts nothing, and a new tail that
+ * begins after a complete one gets a timer of its own. A sequence has
+ * ESC_TIMEOUT in all, from its first byte.
+ */
+function dispatchTokens(state: EditorState, input: TTYInput, text: string): void {
+  let pos = 0;
+  while (pos < text.length) {
+    const tok = nextToken(state, text, pos);
+    if (!tok) break;
+    pos = tok.end;
+    processInput(state, tok.token);
+    if (state.readEnded) break;
+  }
+  const rest = text.slice(pos);
+  if (state.readEnded) {
+    if (rest) {
+      const entry = entryFor(input);
+      entry.text = rest + entry.text;
+    }
+    return;
+  }
+  if (!rest) {
+    // the held tail was consumed: its deadline no longer matters
     if (state.escTimer) {
       clearTimeout(state.escTimer);
       state.escTimer = null;
     }
-    const combined = state.escBuffer + seq;
-    state.escBuffer = "";
-    processInput(state, combined);
     return;
   }
-
-  if (seq === "\x1b") {
-    state.escBuffer = seq;
+  state.escBuffer = rest;
+  if (pos > 0) {
+    // a new tail that begins after a complete token: a deadline of its own
+    if (state.escTimer) {
+      clearTimeout(state.escTimer);
+    }
     state.escTimer = setTimeout(() => flushEscBuffer(state), ESC_TIMEOUT);
-    return;
+  } else if (!state.escTimer) {
+    // the tail only grew: its deadline stays
+    state.escTimer = setTimeout(() => flushEscBuffer(state), ESC_TIMEOUT);
   }
+}
 
-  processInput(state, seq);
+/** Feed keys parked by a previous read into this one; called once the read is set up */
+export function drainPendingInput(state: EditorState, input: TTYInput): void {
+  const entry = pendingByInput.get(input);
+  if (!entry || !entry.text) return;
+  const pending = entry.text;
+  entry.text = "";
+  dispatchTokens(state, input, pending);
+}
+
+/** Handle raw data from the input stream: decode UTF-8 across chunks, then dispatch tokenized keys */
+export function onData(state: EditorState, input: TTYInput, data: Buffer): void {
+  const text = entryFor(input).decoder.write(data);
+  let combined = text;
+  if (state.escBuffer) {
+    // the tail's deadline stays: what joins it does not move it
+    combined = state.escBuffer + text;
+    state.escBuffer = "";
+  }
+  dispatchTokens(state, input, combined);
 }
